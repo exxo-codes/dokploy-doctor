@@ -1,0 +1,9 @@
+C|c1|0|0|"2026-01-01T00:00:00.000000000Z"|"running"|"healthy"|"/dokploy.1.t1"|"dokploy/dokploy:v0.32.0"|"json-file"|"10m"|"/nonexistent/c1-json.log"|"default"|||||
+M|c1|"/var/run/docker.sock"|false
+C|c2|0|0|"2026-01-01T00:00:00.000000000Z"|"running"||"/dokploy-postgres.1.t2"|"postgres:16"|"json-file"|"10m"|"/nonexistent/c2-json.log"|"default"|||||
+C|c3|0|0|"2026-01-01T00:00:00.000000000Z"|"running"||"/dokploy-traefik"|"traefik:v3.8.3"|"json-file"|"10m"|"/nonexistent/c3-json.log"|"bridge"|||||
+P|c3|"80/tcp"|{"HostIp":"0.0.0.0","HostPort":"80"}
+P|c3|"80/tcp"|{"HostIp":"::","HostPort":"80"}
+P|c3|"443/tcp"|{"HostIp":"0.0.0.0","HostPort":"443"}
+P|c3|"443/udp"|{"HostIp":"0.0.0.0","HostPort":"443"}
+M|c3|"/var/run/docker.sock"|false

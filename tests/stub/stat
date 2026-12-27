@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# The real stat, but files of the user who runs the tests look like files of root.
+# As root it changes nothing.
+real=$(PATH=/usr/bin:/bin command -v stat)
+[[ $EUID != 0 ]] || exec "$real" "$@"
+"$real" "$@" | sed -z "s/^\([0-9a-f]* \)$EUID $(id -g) /\10 0 /"
+exit "${PIPESTATUS[0]}"

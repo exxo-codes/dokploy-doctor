@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stands in for "dockerd --validate" in the unit tests. FIXTURE/dockerd is an error message.
+[[ $* == "--validate --config-file="* ]] || exit 1
+[[ ! -e $FIXTURE/dockerd ]] || { cat "$FIXTURE/dockerd" >&2; exit 1; }
+echo "configuration OK" >&2

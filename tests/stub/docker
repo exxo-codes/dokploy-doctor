@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Stands in for the docker command in the unit tests. It answers from the files
+# in $FIXTURE (default: tests/fixtures/healthy). In these files "|" is the field
+# separator. A file that does not exist is an error, like in the real docker.
+set -u
+
+answer() {
+	if [[ -e $FIXTURE/$1.error ]]; then
+		cat "$FIXTURE/$1.error" >&2
+		exit 1
+	fi
+	[[ ! -e $FIXTURE/$1.hang ]] || sleep 60
+	[[ -e $FIXTURE/$1 ]] || { echo "stub: no answer for $1" >&2; exit 1; }
+	tr '|' '\037' <"$FIXTURE/$1"
+	exit 0
+}
+
+[[ -z ${STUB_LOG:-} ]] || { printf '%q ' "$@"; printf '\n'; } >>"$STUB_LOG"
+all="$*"
+case $all in
+	"info "*ServerVersion*) answer info ;;
+	"info "*Warnings*) answer warnings ;;
+	"service inspect dokploy --format "*.Image*) answer service-image ;;
+	"service inspect dokploy --format "*.Secrets*) answer dokploy-secrets ;;
+	"service inspect dokploy --format "*.Env*) answer service-env ;;
+	"service inspect dokploy-postgres --format "*.Secrets*) answer postgres-secrets ;;
+	"service ls -q") answer service-ls ;;
+	"service inspect --format "*) answer services ;;
+	"service ps -q "*) answer service-ps ;;
+	"inspect --type=task "*) answer tasks ;;
+	"ps -aq "*) answer ps ;;
+	"inspect --type=container "*) answer containers ;;
+	"secret inspect "*) answer secret ;;
+	"exec "*"cat /app/package.json") answer app-package ;;
+	"exec "*"traefik version") answer traefik-version ;;
+	"exec "*BETTER_AUTH_SECRET_FILE*) answer auth-secret-file ;;
+	"exec "*"hostname -i"*) answer login ;;
+	"exec "*information_schema*) answer schema ;;
+	"exec "*orch-lab*) answer users-orch-lab ;;
+	"exec "*web-server*) answer dokploy-backup ;;
+	"exec "*"as list"*) answer db-backups ;;
+	"exec "*two_factor_enabled*) answer admins ;;
+esac
+echo "stub: unexpected command: docker $all" >&2
+exit 1

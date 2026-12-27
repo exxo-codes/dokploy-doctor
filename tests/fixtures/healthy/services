@@ -1,0 +1,3 @@
+S|svc1|1|"dokploy"|"any"|||||
+S|svc2|1|"dokploy-postgres"|"any"|||||
+S|svc3|2|"shop-web-abc123"|"any"||"Shop"|"production"|"web"|

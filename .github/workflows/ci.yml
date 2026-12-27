@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        run: >
+          docker run --rm --volume "$PWD:/mnt:ro"
+          koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
+          -x dokploy-doctor tests/run.sh tests/e2e.sh tests/fresh-install.sh tests/stub/docker tests/stub/dockerd tests/stub/df tests/stub/stat
+
+      - name: Unit tests
+        run: tests/run.sh
+
+      # The check of file permissions can only pass when the files belong to root.
+      - name: Unit tests as root
+        run: sudo tests/run.sh

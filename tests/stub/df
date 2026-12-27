@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stands in for df in the unit tests. FIXTURE/df has "PATH USED FREE MOUNT" lines.
+awk -v path="${!#}" '$1 == path { print "header"; print $2, $3, $4; found = 1 } END { exit !found }' "$FIXTURE/df"
