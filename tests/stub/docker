@@ -27,8 +27,9 @@ case $all in
 	"service ls -q") answer service-ls ;;
 	"service inspect --format "*) answer services ;;
 	"service ps -q "*) answer service-ps ;;
+	"inspect --type=task --format {{.ID}} "*) answer new-tasks ;;
 	"inspect --type=task "*) answer tasks ;;
-	"ps -aq "*) answer ps ;;
+	"ps -a "*) answer ps ;;
 	"inspect --type=container "*) answer containers ;;
 	"secret inspect "*) answer secret ;;
 	"exec "*"cat /app/package.json") answer app-package ;;

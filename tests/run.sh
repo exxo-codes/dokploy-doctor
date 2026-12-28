@@ -717,23 +717,28 @@ test_check_perms() {
 # follows one of them changes a file of the system.
 test_check_perms_links() {
 	local base=$ROOT/etc/dokploy outside=$TMP/outside link
-	rm -rf "$outside" && mkdir -m 755 "$outside" && install -m 666 /dev/null "$outside/passwd" && mkdir -m 777 "$outside/dir"
+	rm -rf "$outside" && mkdir -m 755 "$outside" && install -m 644 /dev/null "$outside/passwd" && mkdir -m 755 "$outside/dir"
 	# Links of root are normal: a log in another directory, apps on another disk.
 	healthy && mkdir -m 755 "$base/traefik/dynamic/logs" && install -m 644 /dev/null "$base/traefik/dynamic/logs/access.log"
 	ln -s logs/access.log "$base/traefik/dynamic/access.log"
 	expect etc-dokploy-perms ok '"evidence":[]'
-	ln -s "$outside/dir" "$base/applications"
-	expect etc-dokploy-perms ok "$base/applications leads to $outside/dir, which was not looked at"
+	ln -s "$outside/passwd" "$base/schedules/x"
+	expect etc-dokploy-perms ok "$base/schedules/x leads to $outside/passwd, and only that file itself was looked at"
 	doctor
-	contains "visible for people" "$(tr -s ' \n' ' ' <<<"$OUT")" "$base/applications leads to"
+	contains "visible for people" "$(tr -s ' \n' ' ' <<<"$OUT")" "$base/schedules/x leads to"
 	ln -s "$outside/missing" "$base/schedules/broken"
-	expect etc-dokploy-perms ok "schedules/broken leads to $outside/missing"
+	expect etc-dokploy-perms ok "schedules/broken leads to $outside/missing, which does not exist"
+	ln -s /dev/null "$base/schedules/null"
+	expect etc-dokploy-perms ok "schedules/null leads to /dev/null"
+	ln -s "$outside/dir" "$base/applications"
+	expect etc-dokploy-perms skipped "not everything could be looked at: $base/applications leads to $outside/dir, and what is in there was not looked at"
 	healthy && mv "$base" "$base.moved" && ln -s "$base.moved" "$base"
 	expect etc-dokploy-perms ok '"evidence":[]'
 	chmod 777 "$base.moved/traefik"
 	expect etc-dokploy-perms critical "$base/traefik (777, writable by everybody)"
 
 	# The printed commands leave everything alone that a link leads to.
+	chmod 666 "$outside/passwd" && chmod 777 "$outside/dir"
 	healthy && chmod 777 "$base" && rm -r "$base/ssh"
 	mkdir -p "$base/compose/shop/code" && install -m 666 /dev/null "$base/traefik/dynamic/a.yml" && mkdir -m 777 "$base/other"
 	install -m 644 /dev/null "$base/traefik/dynamic/certificates/x.key" && chmod 777 "$base/compose" "$base/schedules"
@@ -756,8 +761,79 @@ test_check_perms_links() {
 		contains "what to do" "$OUT" "delete the ones that you do not know"
 		lacks "no command for a link" "$OUT" '"$ '
 	done
+	chmod 644 "$outside/passwd"
 	healthy && mkdir -p "$base/compose/shop/code" && ln -s "$outside/passwd" "$base/compose/shop/code/.env" && chown -h 1000 "$base/compose/shop/code/.env"
-	expect etc-dokploy-perms ok ".env leads to $outside/passwd, which was not looked at"
+	expect etc-dokploy-perms ok ".env leads to $outside/passwd, and only that file itself was looked at"
+}
+
+# A link of root is no protection for the file that it leads to.
+test_check_perms_link_targets() {
+	local i base=$ROOT/etc/dokploy open=$TMP/open shut=$TMP/closed
+	rm -rf "$open" "$shut" && mkdir "$open" "$shut" && chmod 755 "$TMP" "$open" && chmod 700 "$shut"
+	install -m 666 /dev/null "$open/file" && install -m 666 /dev/null "$shut/file" && mkdir -m 777 "$open/dir"
+	healthy && ln -s "$open/file" "$base/schedules/x"
+	expect etc-dokploy-perms critical "$base/schedules/x leads to $open/file (666, writable by everybody)\"],"
+	contains "what to do" "$OUT" '"fix":["A link does not protect what it leads to.'
+	lacks "no command for the target" "$OUT" '"$ '
+	healthy && ln -s "$shut/file" "$base/schedules/x"
+	expect etc-dokploy-perms ok
+	healthy && ln -s "$open/dir" "$base/compose"
+	expect etc-dokploy-perms critical "$base/compose leads to $open/dir (777, writable by everybody)"
+	healthy && mkdir -p "$base/compose/shop/code/deploy" && chmod -R go-w "$base" && install -m 666 /dev/null "$base/compose/shop/code/deploy/prod.yml"
+	ln -s deploy/prod.yml "$base/compose/shop/code/docker-compose.yml"
+	expect etc-dokploy-perms critical "code/docker-compose.yml leads to $base/compose/shop/code/deploy/prod.yml (666, writable by everybody)"
+	chmod 700 "$base/compose"
+	expect etc-dokploy-perms ok
+	# A container of the app gets to its files all the same.
+	ln -s ../compose/shop/code/deploy/prod.yml "$base/schedules/x"
+	expect etc-dokploy-perms critical "schedules/x leads to $base/compose/shop/code/deploy/prod.yml (666, writable by everybody)"
+	if ((EUID == 0)); then
+		chmod 644 "$base/compose/shop/code/deploy/prod.yml" && chown -R 1000 "$base/compose/shop/code"
+		expect etc-dokploy-perms critical "schedules/x leads to $base/compose/shop/code/deploy/prod.yml (644, belongs to user id 1000)\"],"
+	fi
+	# Many links must not hide one, and must not take long.
+	healthy && mkdir -p "$base/compose/shop/code" && chmod -R go-w "$base"
+	for i in {1..3000}; do ln -s "$open/none" "$base/compose/shop/code/$i.yml"; done
+	SECONDS=0
+	expect etc-dokploy-perms ok "and 2996 more links"
+	ln -s "$open/file" "$base/compose/shop/code/z.yml"
+	expect etc-dokploy-perms critical "code/z.yml leads to $open/file (666, writable by everybody)"
+	((SECONDS < 10)) || fail "$SECONDS seconds for 3000 links"
+}
+
+# On an old server every user can choose the names in /etc/dokploy.
+test_check_perms_names() {
+	local i long deep base=$ROOT/etc/dokploy
+	healthy && mkdir -m 777 "$base/traefik " "$base/end"$'\n' "$base/ start"
+	expect etc-dokploy-perms critical "/etc/dokploy/traefik\\\\  (777, writable by everybody)"
+	lacks "the real directory" "$OUT" "/etc/dokploy/traefik (777"
+	doctor --only etc-dokploy-perms
+	sed -n 's/^\(  Fix\)\{0,1\} *\$ //p' <<<"$OUT" | sed -E 's#chown (-h )?root:root#true#' >"$TMP/fix"
+	"$BASH" -e "$TMP/fix" || fail "the printed commands"
+	expect etc-dokploy-perms ok
+	# So many long paths do not fit into one command.
+	printf -v long '%0200d' 0
+	healthy && chmod 777 "$base" && deep=$base/schedules
+	for i in {1..15}; do deep+=/$long; done
+	mkdir -p "$deep" && chmod -R go-w "$base/schedules"
+	(cd "$deep" && for i in {1..1500}; do : >"$long$i"; done && chmod -R go-w .)
+	expect etc-dokploy-perms critical "$base (777, writable by everybody)\"],"
+	rm -rf "$base/schedules"
+	# One command for a few directories, another one for very many.
+	healthy
+	for i in {1..3000}; do mkdir -m 777 "$base/$long$i"; done
+	SECONDS=0
+	expect etc-dokploy-perms critical "and 2992 more"
+	contains "a short command" "$OUT" "\$ find $base -mindepth 1 -maxdepth 1 -type d ! -name applications ! -name compose ! -type l -exec"
+	((SECONDS < 10)) || fail "$SECONDS seconds for 3000 directories"
+	doctor --only etc-dokploy-perms
+	sed -n 's/^\(  Fix\)\{0,1\} *\$ //p' <<<"$OUT" | sed -E 's#chown (-h )?root:root#true#' >"$TMP/fix"
+	"$BASH" -e "$TMP/fix" || fail "the printed commands"
+	expect etc-dokploy-perms ok
+	# A path without an answer is not a good one.
+	healthy && printf '#!/bin/bash\nPATH=%q stat "$@" | tail -z -n +2\n' "$PATH" >"$TMP/stat" && chmod 755 "$TMP/stat"
+	PATH=$TMP:$PATH expect etc-dokploy-perms skipped "1 of 7 paths in $base could not be read"
+	rm "$TMP/stat"
 }
 
 test_check_ports() {
@@ -953,10 +1029,23 @@ test_check_docker_sock() {
 		"M|c4|\"$TMP/root-link\"|false" "M|c4|\"$TMP/run-link\"|false" "M|c4|\"$TMP\"|false" 'M|c4|"a-volume"|false' 'M|c4|"/nonexistent"|false'
 	expect docker-sock info "\"evidence\":[\"x: $TMP/root-link, which is /\",\"x: $TMP/run-link, which is /var/run\"]"
 	printf '#!/bin/sh\ncase $* in *slow*) sleep 60 ;; esac\nexec /usr/bin/stat "$@"\n' >"$TMP/stat" && chmod 755 "$TMP/stat"
-	healthy && append containers 'M|c2|"/slow"|false' && sed -i 's#timeout -k 1 5 stat#timeout -k 1 1 stat#' "$TMP/doctor"
+	healthy && append containers 'M|c2|"/slow"|false' && sed -i 's/local wait=5/local wait=1/' "$TMP/doctor"
 	append ps c4 && append containers 'C|c4|0|0|"2026-01-01T00:00:00Z"|"running"||"/x"|"x"|"local"||"/nonexistent"|"bridge"|||||' 'M|c4|"/slow"|false'
 	PATH=$TMP:$PATH expect docker-sock ok '"evidence":["x: /slow did not answer and was not looked at"]'
+	# Many containers on the same drive, and many directories of it.
+	for i in {10..29}; do
+		append ps "c$i"
+		append containers "C|c$i|0|0|\"2026-01-01T00:00:00Z\"|\"running\"||\"/x$i\"|\"x\"|\"local\"||\"/nonexistent\"|\"bridge\"|||||" "M|c$i|\"/slow\"|false" "M|c$i|\"/slow/$i\"|false"
+	done
+	append containers "M|c29|\"$TMP/root-link\"|false"
+	SECONDS=0
+	PATH=$TMP:$PATH expect docker-sock info "x29: $TMP/root-link, which is /"
+	contains "a short list" "$OUT" '"and 37 more mounts were not looked at"'
+	((SECONDS < 20)) || fail "$SECONDS seconds for a drive that does not answer"
 	rm "$TMP/stat"
+	# The real name has a control character, and Docker writes it as \x01.
+	healthy && append ps c4 && append containers 'C|c4|0|0|"2026-01-01T00:00:00Z"|"running"||"/x"|"x"|"local"||"/nonexistent"|"bridge"|||||' 'M|c4|"/srv/a\x01b/docker.sock"|false'
+	expect docker-sock ok '/docker.sock has unusual characters and was not looked at"]'
 }
 
 # The name of a container is free as long as no other container has it. The services of
@@ -975,8 +1064,26 @@ test_names_of_dokploy() {
 	# Dokploy up to 0.31 ran its monitoring as a plain container.
 	healthy && append ps c4 && append containers 'C|c4|0|0|"2026-01-01T00:00:00Z"|"running"||"/dokploy-monitoring"|"dokploy/monitoring:latest"|"local"||"/nonexistent"|"host"|||||' \
 		'M|c4|"/var/run/docker.sock"|true'
+	expect docker-sock info "dokploy-monitoring (container): /var/run/docker.sock"
+	expect published-ports info "dokploy-monitoring (container) uses the host network"
+	write service-image 'dokploy/dokploy:v0.31.9'
 	expect docker-sock ok
 	expect published-ports ok
+	write service-image 'dokploy/dokploy:latest' # the version is in the container then
+	expect docker-sock info "dokploy-monitoring (container)"
+	write app-package '"version": "v0.31.9",'
+	expect docker-sock ok
+	# In a crash loop the next container of Dokploy exists before its task knows about it.
+	local next=0123456789abcdefghijklmno
+	healthy && append ps "c4 \"dokploy.1.$next\"" && append containers "C|c4|0|0|\"0001-01-01T00:00:00Z\"|\"created\"||\"/dokploy.1.$next\"|\"x\"|\"local\"||\"/nonexistent\"|\"default\"|||||" \
+		'M|c4|"/var/run/docker.sock"|false'
+	expect docker-sock info "dokploy.1.$next: /var/run/docker.sock"
+	write new-tasks "$next svc1 "
+	expect docker-sock ok
+	write new-tasks "$next svc1 c4"
+	expect docker-sock ok
+	write new-tasks "$next svc1 c1" # this task has another container
+	expect docker-sock info "dokploy.1.$next: /var/run/docker.sock"
 	# A port of the dokploy service that is not the panel.
 	healthy && append services 'P|svc1|9229|"tcp"|9229|"ingress"'
 	expect published-ports info '"evidence":["9229/tcp on all interfaces: dokploy"]'
@@ -1002,12 +1109,36 @@ test_names_cannot_draw() {
 }
 
 test_check_traefik() {
-	local traefik=$ROOT/etc/dokploy/traefik
+	local path mode traefik=$ROOT/etc/dokploy/traefik
 	healthy && expect traefik-access-log ok "request logging is off"
 	sed -i "s#/etc/dokploy#$ROOT&#" "$traefik/traefik.yml"
 	printf 'accessLog:\n  filePath: %s/dynamic/access.log\n' "$traefik" >>"$traefik/traefik.yml"
 	expect traefik-access-log warning "mkdir -p -m 755 logs"
 	lacks "the cleanup keeps the link" "$OUT" "Update Dokploy"
+	# Somebody else may have chosen the names, or could put a link in the way of the command.
+	for path in "" /traefik /traefik/traefik.yml /traefik/dynamic; do
+		mode=$(stat -c %a "${traefik%/*}$path") && chmod o+w "${traefik%/*}$path"
+		expect traefik-access-log warning "It prints the command as soon as only root can change these files"
+		lacks "no command" "$OUT" '"$ '
+		chmod "$mode" "${traefik%/*}$path"
+	done
+	mkdir "$TMP/elsewhere" && ln -s "$TMP/elsewhere" "$traefik/dynamic/logs"
+	expect traefik-access-log warning
+	lacks "logs is a link" "$OUT" '"$ '
+	rm "$traefik/dynamic/logs" && expect traefik-access-log warning '"$ cd'
+	cp "$traefik/traefik.yml" "$TMP/traefik.yml"
+	for path in "$traefik/dynamic/-rf" "$traefik/dynamic/a b" "$traefik/dynamic/dokploy.yml" "$traefik/dynamic/x;id" "$traefik/dynamic/certificates"; do
+		sed "s#filePath: .*#filePath: $path#" "$TMP/traefik.yml" >"$traefik/traefik.yml"
+		expect traefik-access-log warning
+		lacks "a strange name: $path" "$OUT" '"$ '
+	done
+	sed "s#filePath: .*#filePath: /usr/lib#; s#directory: .*#directory: /usr#" "$TMP/traefik.yml" >"$traefik/traefik.yml"
+	expect traefik-access-log warning "/usr/lib"
+	lacks "a directory of the system" "$OUT" '"$ '
+	sed "s#filePath: .*#filePath: $TMP/elsewhere/access.log#; s#directory: .*#directory: $TMP/elsewhere#" "$TMP/traefik.yml" >"$traefik/traefik.yml"
+	expect traefik-access-log warning "elsewhere/access.log"
+	lacks "another directory" "$OUT" '"$ '
+	cp "$TMP/traefik.yml" "$traefik/traefik.yml"
 	write service-image 'dokploy/dokploy:v0.31.0'
 	expect traefik-access-log warning "Update Dokploy to 0.31.1 or later first"
 	mkdir "$traefik/dynamic/logs" && ln -s logs/access.log "$traefik/dynamic/access.log"
@@ -1139,6 +1270,8 @@ test_check_compromise() {
 	healthy && change containers '/^C\|c2/s/running/exited/'
 	expect compromise-signs ok "none of these 21 indicators"
 	contains "database part did not run" "$OUT" "the Dokploy accounts were not looked at: the dokploy-postgres container does not run on this node"
+	append ps c4 && append containers 'C|c4|0|0|"2026-01-01T00:00:00Z"|"running"||"/dokploy-postgres"|"postgres:16"|"local"||"/nonexistent"|"bridge"|||||'
+	expect admin-2fa skipped "dokploy-postgres is a plain container here and not a Swarm service of Dokploy"
 }
 
 test_check_disk() {

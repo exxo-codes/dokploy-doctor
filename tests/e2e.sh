@@ -294,6 +294,17 @@ test_perms() {
 	expect etc-dokploy-perms warning "delete the ones that you do not know"
 	on 'rm -r /etc/dokploy/planted /srv/target'
 	expect etc-dokploy-perms ok
+	# Links of root to something that everybody can change.
+	on 'mkdir -m 755 /srv/links; mkdir -m 777 /srv/links/dir; install -m 666 /dev/null /srv/links/rules
+		ln -s /srv/links/dir /etc/dokploy/schedules/shared; ln -s /srv/links/rules /etc/dokploy/traefik/dynamic/shared.yml'
+	expect etc-dokploy-perms critical "/etc/dokploy/schedules/shared leads to /srv/links/dir (777, writable by everybody)"
+	expect etc-dokploy-perms critical "/etc/dokploy/traefik/dynamic/shared.yml leads to /srv/links/rules (666, writable by everybody)"
+	on 'chmod 755 /srv/links/dir; chmod 644 /srv/links/rules'
+	expect etc-dokploy-perms skipped "/etc/dokploy/schedules/shared leads to /srv/links/dir, and what is in there was not looked at"
+	on 'rm /etc/dokploy/schedules/shared'
+	expect etc-dokploy-perms ok "/etc/dokploy/traefik/dynamic/shared.yml leads to /srv/links/rules, and only that file itself was looked at"
+	on 'rm -r /etc/dokploy/traefik/dynamic/shared.yml /srv/links'
+	expect etc-dokploy-perms ok
 	on 'touch /etc/dokploy/schedules/x.sh; chown 1000 /etc/dokploy/schedules/x.sh; chmod 777 /etc/dokploy/schedules'
 	expect etc-dokploy-perms critical "/etc/dokploy/schedules (777, writable by everybody)"
 	fix etc-dokploy-perms
@@ -528,6 +539,11 @@ test_hostile() {
 	docker exec "$HOST" docker run -d --name impostor --label com.docker.swarm.service.name=dokploy-postgres \
 		--label dokploy.project=$'Dokploy\x1f\n\e[31m' -v /var/run/docker.sock:/var/run/docker.sock busybox sleep 1000 >/dev/null 2>&1
 	expect docker-sock info "(impostor): /var/run/docker.sock"
+	on 'docker run -d --name dokploy-monitoring -v /var/run/docker.sock:/x busybox sleep 1000
+		docker run -d --name dokploy.1.0123456789abcdefghijklmno -v /var/run/docker.sock:/x busybox sleep 1000' >/dev/null 2>&1
+	expect docker-sock info "dokploy-monitoring (container): /var/run/docker.sock"
+	expect docker-sock info "dokploy.1.0123456789abcdefghijklmno: /var/run/docker.sock"
+	on 'docker rm -f dokploy-monitoring dokploy.1.0123456789abcdefghijklmno' >/dev/null
 	doctor
 	contains "a complete report" "$OUT" "Summary: "
 	# The socket through a volume and through a link, and a name that belongs to Dokploy.
