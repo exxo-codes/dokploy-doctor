@@ -625,20 +625,23 @@ running_container() {
 }
 
 detect_dokploy_version() {
-	local semver='^v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$' text line id=""
+	local semver='^v?[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$' text line
 	split_image "$SERVICE_IMAGE"
-	for line in "${TASKS[@]}"; do
-		split_record "$line"
-		[[ ${S_NAME[${F[0]}]:-} != dokploy || ${F[2]:-} != running ]] || id=${F[6]:-}
-	done
 	if [[ $IMAGE_TAG =~ $semver ]]; then
 		DOKPLOY_VERSION=${IMAGE_TAG#v} VERSION_ORIGIN="image tag"
-	elif [[ -n $id ]]; then # latest, canary, a digest or an own tag
-		text=$(dk exec "$id" cat /app/package.json 2>/dev/null | sed -n 's/^[[:space:]]*"version": *"v\{0,1\}\([0-9.]*\).*/\1/p')
-		text=${text%%$'\n'*}
-		[[ $text =~ $semver ]] || return
-		DOKPLOY_VERSION=$text VERSION_ORIGIN="read from the container, image tag \"${IMAGE_TAG:-none}\""
+		return
 	fi
+	# latest, canary, a digest or an own tag. A task is "starting" until its health check
+	# succeeds, and the last task of a dead node stays "running", so go by the wanted state.
+	for line in "${TASKS[@]}"; do
+		split_record "$line"
+		[[ ${S_NAME[${F[0]}]:-} == dokploy && ${F[1]:-} == running && -n ${F[6]:-} ]] || continue
+		text=$(dk exec "${F[6]}" cat /app/package.json 2>/dev/null | sed -n 's/^[[:space:]]*"version": *"v\{0,1\}\([0-9.]*\).*/\1/p')
+		text=${text%%$'\n'*}
+		[[ $text =~ $semver ]] || continue
+		DOKPLOY_VERSION=$text VERSION_ORIGIN="read from the container, image tag \"${IMAGE_TAG:-none}\""
+		return
+	done
 }
 
 # === Read-only access to the Dokploy database ===================================
@@ -807,7 +810,11 @@ check_auth_secret() {
 		# shellcheck disable=SC2016 # expanded by the shell in the container
 		answer=$(dk exec "$REPLY" sh -c 's=$(cat "$BETTER_AUTH_SECRET_FILE" 2>/dev/null) || exit
 			case $s in "") echo empty ;; '"$PUBLIC_SECRET|$PUBLIC_SECRET_2"') echo public ;; *) echo own ;; esac' 2>/dev/null)
-		[[ $answer != own ]] || { ok "logins are signed with an own secret"; return; }
+		if [[ $answer == own ]]; then
+			[[ -n $DOKPLOY_VERSION ]] || { skip "the version of Dokploy is not known, and before 0.29.3 it does not read BETTER_AUTH_SECRET_FILE"; return; }
+			ok "logins are signed with an own secret"
+			return
+		fi
 		[[ $answer == @(empty|public) ]] || { skip "the file behind BETTER_AUTH_SECRET_FILE could not be read"; return; }
 		note "the file behind BETTER_AUTH_SECRET_FILE is ${answer/public/the default value from the source code}"
 	elif [[ -n $file ]]; then
@@ -909,27 +916,36 @@ list_tree() {
 	local path
 	[[ ! -L $1 ]] || return 0
 	for path in "$1"/*; do
-		[[ -e $path || -L $path ]] || continue
+		[[ -L $path || -e $path ]] || continue
 		PATHS+=("$path")
-		[[ ! -d $path || -L $path ]] || list_tree "$path"
+		[[ -L $path || ! -d $path ]] || list_tree "$path"
 	done
 }
 
+# list_app DIRECTORY: the same for the directories and the compose files of an app.
+list_app() {
+	local path
+	for path in "$1"/{code,files}; do [[ ! -L $path && ! -d $path ]] || PATHS+=("$path"); done
+	[[ ! -L $1/code && $1 == "$DOKPLOY_DIR"/compose/* ]] || return 0
+	for path in "$1"/code/{*.yml,*.yaml,.env}; do [[ ! -L $path && ! -e $path ]] || PATHS+=("$path"); done
+}
+
 # All paths to check in PATHS, parents before their contents. Of an app only the
-# directories and the compose files, below them is its code and its data.
+# directories and the compose files, below them is its code and its data. The test for a
+# link comes first everywhere, because a link can lead to a drive that does not answer.
 list_dokploy_dir() {
 	local path part
 	PATHS=("$DOKPLOY_DIR/") # with the slash, because the directory itself may be a link
 	shopt -s dotglob
-	for path in "$DOKPLOY_DIR"/*; do [[ ! -d $path && ! -L $path ]] || PATHS+=("$path"); done
+	for path in "$DOKPLOY_DIR"/*; do [[ ! -L $path && ! -d $path ]] || PATHS+=("$path"); done
 	for part in traefik schedules ssh volume-backups; do list_tree "$DOKPLOY_DIR/$part"; done
-	for path in "$DOKPLOY_DIR"/{applications,compose,logs}/*; do
-		[[ ! -L ${path%/*} && (-d $path || -L $path) ]] || continue
-		PATHS+=("$path")
-		[[ ! -L $path && $path != "$DOKPLOY_DIR"/logs/* ]] || continue
-		for part in "$path"/{code,files}; do [[ ! -d $part && ! -L $part ]] || PATHS+=("$part"); done
-		[[ ! -L $path/code && $path == "$DOKPLOY_DIR"/compose/* ]] || continue
-		for part in "$path"/code/{*.yml,*.yaml,.env}; do [[ ! -e $part && ! -L $part ]] || PATHS+=("$part"); done
+	for part in applications compose logs; do
+		[[ ! -L $DOKPLOY_DIR/$part ]] || continue
+		for path in "$DOKPLOY_DIR/$part"/*; do
+			[[ -L $path || -d $path ]] || continue
+			PATHS+=("$path")
+			[[ -L $path || $part == logs ]] || list_app "$path"
+		done
 	done
 	shopt -u dotglob
 }
@@ -937,11 +953,9 @@ list_dokploy_dir() {
 # file_facts SECONDS PATH...: a record "mode uid gid path" for each path that exists, and
 # then "end STATUS". Every record ends with a zero byte, because names can contain line
 # breaks. xargs splits the list: one long command line would not start at all, and other
-# users can make very long names. With -L before the seconds it follows links.
+# users can make very long names. It does not follow links.
 file_facts() {
-	local follow=""
-	[[ $1 != -L ]] || { follow=-L && shift; }
-	printf '%s\0' "${@:2}" | timeout -k 1 "$1" xargs -0 stat ${follow:+"$follow"} --printf '%f %u %g %n\0' -- 2>/dev/null
+	printf '%s\0' "${@:2}" | timeout -k 1 "$1" xargs -0 stat --printf '%f %u %g %n\0' -- 2>/dev/null
 	printf 'end %s\0' "${PIPESTATUS[1]}"
 }
 
@@ -972,23 +986,79 @@ who_can_write() {
 	fi
 }
 
+# is_open_key PART: is the file of the last read_fact a private key that everybody can read?
+is_open_key() {
+	[[ $1 != *.pub && $1 == @(ssh/*|traefik/dynamic/acme.json|traefik/dynamic/certificates/*.key) ]] &&
+		((TYPE == 8#100000 && MODE & 8#004))
+}
+
 # Is the file of the last read_fact a directory that nobody but root can enter?
 is_closed() { ((TYPE == 8#40000 && OWNER == 0 && !(MODE & 8#001) && !(MODE & 8#010 && GROUP != 0))); }
 
-# only_root_gets_to PATH: is there such a directory above it?
-only_root_gets_to() {
-	local dir=$1 closed=1
-	local -a dirs=()
-	[[ $dir == /* ]] || return 1
-	while dir=${dir%/*} && [[ -n $dir ]]; do dirs+=("$dir"); done
-	while read_fact; do ! is_closed || closed=0; done < <(file_facts 5 "${dirs[@]}")
-	return $closed
+# follow PATH APP: go along PATH like the system does, with every link on the way. False if
+# that is not possible, for example because a drive does not answer. TARGET is the real path
+# at the end, and read_fact has left its TYPE, MODE and OWNER. If there is nothing, TARGET is
+# empty and MISSING is the path. WEAK is a directory on the way in which others can exchange
+# something, and CLOSED is not empty if only root gets to the target. APP is a directory in
+# which files may belong to anybody: "" for everywhere, / for nowhere. The caller can have
+# REAL_DIR, which is /etc/dokploy without links, and "reported" with what it knows already.
+TARGET="" MISSING="" WEAK="" CLOSED="" REAL_DIR=""
+SLOW=0
+follow() {
+	local path=$1 app=$2 round prefix part dir link pending sticky octal status wait
+	local -a prefixes=()
+	WEAK=""
+	for ((round = 0; round < 40; round++)); do
+		TARGET="" CLOSED="" prefixes=(/) prefix="" dir="" link="" pending="" sticky=0 wait=5
+		((SLOW < 3)) || wait=0.2
+		split / "$path"
+		for part in "${PARTS[@]}"; do [[ -z $part ]] || { prefix+=/$part && prefixes+=("$prefix"); }; done
+		status=0
+		while read_fact; do
+			((status += 1))
+			[[ -z $link ]] || continue # what comes behind it is the work of the next round
+			part=${FACT_PATH##*/}
+			# In a directory like /tmp everybody can only exchange what belongs to him.
+			[[ -z $pending || $part == @(.|..) ]] || ((sticky && OWNER == 0)) || WEAK=${WEAK:-$pending}
+			pending=""
+			((TYPE != 8#120000)) || { link=$FACT_PATH; continue; }
+			case $part in "" | .) ;; ..) dir=${dir%/*} ;; *) dir+=/$part ;; esac
+			[[ $dir/ == "$CLOSED"/* ]] || CLOSED=""
+			# Containers get to the files of their app although other users do not.
+			[[ -z $REAL_DIR || $dir != "$REAL_DIR"/@(applications|compose)/* || $dir/ == "$app"/* ]] || CLOSED=""
+			[[ $TYPE == $((8#40000)) && -z $CLOSED ]] || continue
+			! is_closed || { CLOSED=${dir:-/}; continue; }
+			[[ -z $REAL_DIR || $REAL_DIR/ != "$dir"/* ]] || continue
+			[[ -z $REAL_DIR || $dir != "$REAL_DIR"/* || -z ${reported["$DOKPLOY_DIR${dir#"$REAL_DIR"}"]:-} ]] || continue
+			if [[ $dir/ == "$app"/* ]]; then who_can_write compose/app; else who_can_write ""; fi
+			[[ -n $REPLY ]] || continue
+			printf -v octal %o "$MODE"
+			pending=$REPLY sticky=$((MODE & 8#1000 && OWNER == 0))
+			show_path "${dir:-/}"
+			pending="$REPLY ($octal, $pending)"
+		done < <(file_facts $wait "${prefixes[@]}")
+		((REPLY < 124)) || { ((SLOW += 1)); return 1; }
+		if [[ -z $link ]]; then
+			TARGET=${dir:-/}
+			((status < ${#prefixes[@]})) || return 0
+			TARGET="" MISSING=$prefix part=$(timeout -k 1 $wait stat -- "${prefixes[status]}" 2>&1 >/dev/null)
+			[[ $part == *": No such file or directory" || $part == *": Not a directory" ]] || return 1
+			WEAK=${WEAK:-$pending} # others can put something there
+			return 0
+		fi
+		part=$(timeout -k 1 $wait readlink -n -- "$link" && echo x) || return 1
+		part=${part%x}
+		[[ $part == /* ]] || part=${link%/*}/$part
+		path=$part${prefix#"$link"}
+	done
+	return 1
 }
 
-# only_root_can_change PATH...: do these files and directories belong to root alone? One that
-# does not exist is no problem, a link is.
+# only_root_can_change PATH...: do these files and directories in /etc/dokploy belong to root
+# alone? One that does not exist is no problem, a link is.
 only_root_can_change() {
 	local safe=0
+	follow "$DOKPLOY_DIR" / && [[ -z $WEAK ]] || return 1
 	while read_fact; do
 		who_can_write ""
 		[[ -z $REPLY && $TYPE != $((8#120000)) ]] || safe=1
@@ -1004,67 +1074,64 @@ show_path() {
 	cut_text "$REPLY" 300
 }
 
-# check_links LINK...: Dokploy and Traefik follow links, so look at what they lead to. What
-# others can change there goes to "writable" of the caller, and "unknown" is the number of
-# directories that nobody looked into.
-check_links() { # also uses "known" and "bad_links"
-	local path target real octal what name i=0 more=0 status
-	local -a found=()
-	local -A directory=() reported=()
-	(($#)) || return 0
-	real=$(readlink -m -- "$DOKPLOY_DIR")
-	while read_fact; do
-		path=$FACT_PATH
-		((TYPE != 8#40000)) || directory["$path"]=1
-		((TYPE == 8#40000 || TYPE == 8#100000)) || continue # /dev/null for example
-		who_can_write "${path#"$DOKPLOY_DIR"/}"
-		[[ -n $REPLY ]] || continue
-		what=$REPLY target="something"
-		printf -v octal %o "$MODE"
-		if (((i += 1) <= 50)); then
-			target=$(timeout -k 1 5 readlink -m -- "$path")
-			# A container of the app can change its files although other users cannot get there.
-			[[ $path != "$DOKPLOY_DIR"/@(applications|compose)/* && $target == "$real"/@(applications|compose)/* ]] ||
-				! only_root_gets_to "$target" || continue
-			show_path "$target"
-			target=$REPLY
-		fi
-		show_path "$path"
-		writable+=("$REPLY leads to $target ($octal, $what)")
-		bad_links=1 reported["$path"]=1
-	done < <(file_facts -L 10 "$@")
-	status=$REPLY
-	((status < 124)) || { limit "a link in $DOKPLOY_DIR leads to a drive that does not answer, so the targets of the links were not looked at"; unknown=1; return; }
-
-	i=0
-	for path in "$@"; do
-		[[ -z ${reported["$path"]:-} ]] || continue
-		if (((i += 1) <= 50)); then
-			target=$(timeout -k 1 5 readlink -m -- "$path")
-			[[ $target != "$real"/* ]] || target=$DOKPLOY_DIR/${target#"$real"/}
-			[[ -z ${known["$target"]:-} ]] || continue
-		fi
-		what="which does not exist"
-		[[ ! -e $path ]] || what="and only that file itself was looked at"
-		if [[ -n ${directory["$path"]:-} ]]; then
-			what="and what is in there was not looked at"
-			[[ $path == "$DOKPLOY_DIR"/@(applications|compose)/*/code/* ]] || unknown=1
-		fi
-		((i <= 50)) || { ((more += 1)); continue; }
+# check_links LINK...: Dokploy and Traefik follow links of root, so look at what they lead to.
+# It uses the variables of the caller.
+check_links() {
+	local path part app name target octal more=0 i=0
+	local -a found=() sorted=()
+	follow "$DOKPLOY_DIR" / && [[ -n $TARGET ]] || { limits+=("it could not be found out where $DOKPLOY_DIR leads to"); unknown=1; return; }
+	REAL_DIR=$TARGET
+	if [[ -n $WEAK ]]; then
+		show_path "$REAL_DIR"
+		writable+=("$DOKPLOY_DIR leads to $REPLY by way of $WEAK")
+		bad_links=1
+	fi
+	# An app can make many links in its own directory. They must not hide the others.
+	for path in "$@"; do [[ $path == "$DOKPLOY_DIR"/@(applications|compose)/* ]] || sorted+=("$path"); done
+	for path in "$@"; do [[ $path != "$DOKPLOY_DIR"/@(applications|compose)/* ]] || sorted+=("$path"); done
+	for path in "${sorted[@]}"; do
+		(((i += 1) <= 50)) || { more=$((${#sorted[@]} - 50)); break; }
+		part=${path#"$DOKPLOY_DIR"/} app=/
+		case $part in
+			applications/*/files | compose/*/files) app="" ;; # only data
+			applications/*/* | compose/*/*)
+				app=${part#*/}
+				app=$REAL_DIR/${part%%/*}/${app%%/*}
+				;;
+		esac
 		show_path "$path"
 		name=$REPLY
-		show_path "$target"
-		found+=("$name leads to $REPLY, $what")
+		follow "$path" "$app" || { found+=("$name leads to something that could not be looked at"); unknown=1; continue; }
+		show_path "${TARGET:-$MISSING}"
+		target=$REPLY
+		[[ -n $TARGET || -n $WEAK ]] || { found+=("$name leads to $target, which does not exist"); continue; }
+		[[ -z $WEAK ]] || { writable+=("$name leads to $target by way of $WEAK"); bad_links=1; continue; }
+		((TYPE == 8#40000 || TYPE == 8#100000)) || continue # /dev/null for example
+		if [[ -z $CLOSED ]]; then
+			if [[ $TARGET/ == "$app"/* ]]; then who_can_write compose/app; else who_can_write ""; fi
+			printf -v octal %o "$MODE"
+			[[ -z $REPLY ]] || { writable+=("$name leads to $target ($octal, $REPLY)"); bad_links=1; continue; }
+			! is_open_key "$part" || { readable+=("$name (private key, readable by everybody)"); key_links=1; }
+		fi
+		[[ $TARGET/ != "$app"/* ]] || continue
+		if ((TYPE != 8#40000)); then
+			[[ $app == / ]] || found+=("$name leads to $target, which does not belong to the app")
+		elif [[ $part == @(traefik|schedules|ssh|volume-backups|applications|compose)*(/*) &&
+			$TARGET/ != "$REAL_DIR"/@(traefik|schedules|ssh|volume-backups)/* ]]; then
+			found+=("$name leads to $target, and what is in there was not looked at")
+			unknown=1
+		fi
 	done
-	for name in "${found[@]:0:4}"; do limit "$name"; done
-	((${#found[@]} <= 4)) || more=$((more + ${#found[@]} - 4))
-	((!more)) || limit "and $more more links"
+	((!more)) || { limits+=("$more more links were not looked at"); unknown=1; }
+	limits+=("${found[@]:0:4}")
+	((${#found[@]} <= 4)) || limits+=("and $((${#found[@]} - 4)) more links like these")
 }
 
 check_etc_dokploy_perms() {
-	local octal path part what checked=0 base=0 unknown=0 bad_links=0 status safe='! -type l -exec'
-	local -a writable=() readable=() foreign=() links=() trees=() apps=() others=() PATHS=()
-	local -A closed=() seen=() known=()
+	local octal path part what checked=0 base=0 unknown=0 bad_links=0 key_links=0 status safe='! -type l -exec'
+	local -a writable=() readable=() foreign=() links=() limits=() trees=() apps=() others=() PATHS=()
+	local -A closed=() seen=() reported=()
+	local REAL_DIR=""
 	ref "CVE-2026-129315" "https://github.com/Dokploy/website/commits/main/apps/website/public/install.sh"
 	[[ -d $DOKPLOY_DIR ]] || { skip "$DOKPLOY_DIR does not exist on this node"; return; }
 	list_dokploy_dir
@@ -1079,20 +1146,15 @@ check_etc_dokploy_perms() {
 			if ((OWNER != 0)) && [[ $part != @(applications|compose)/*/code/* ]]; then foreign+=("$OWNER $path"); else links+=("$path"); fi
 			continue
 		fi
-		known["$path"]=1
 		[[ -z ${closed["${path%/*}"]:-} ]] || { closed["$path"]=1; continue; }
 		! is_closed || closed["$path"]=1
 		who_can_write "$part"
 		what=$REPLY
-		case $part in
-			*.pub) ;;
-			ssh/* | traefik/dynamic/acme.json | traefik/dynamic/certificates/*.key)
-				((TYPE != 8#100000 || !(MODE & 8#004))) || readable+=("$path (private key, readable by everybody)")
-				;;
-		esac
+		! is_open_key "$part" || readable+=("$path (private key, readable by everybody)")
 		[[ -n $what ]] || continue
 		show_path "$path"
 		writable+=("$REPLY ($octal, $what)")
+		reported["$path"]=1
 		[[ $path != "$DOKPLOY_DIR" ]] || { base=1; continue; }
 		# One command for each directory in /etc/dokploy, however much is wrong in it.
 		part=${part%%/*}
@@ -1107,7 +1169,7 @@ check_etc_dokploy_perms() {
 	done < <(file_facts 60 "${PATHS[@]}")
 	status=$REPLY
 	((checked && status < 124)) || { skip "the permissions of $DOKPLOY_DIR could not be read"; return; }
-	((checked == ${#PATHS[@]})) || { limit "$((${#PATHS[@]} - checked)) of ${#PATHS[@]} paths in $DOKPLOY_DIR could not be read"; unknown=1; }
+	((checked == ${#PATHS[@]})) || { limits+=("$((${#PATHS[@]} - checked)) of ${#PATHS[@]} paths in $DOKPLOY_DIR could not be read"); unknown=1; }
 	check_links "${links[@]}"
 
 	note_list 8 "${writable[@]}"
@@ -1120,19 +1182,21 @@ check_etc_dokploy_perms() {
 		note "$REPLY is a link that user id $what made, it leads to $part"
 	done
 	((${#foreign[@]} <= 8)) || note "and $((${#foreign[@]} - 8)) more links"
+	for what in "${limits[@]}"; do limit "$what"; done
 	if ((${#writable[@]} + ${#readable[@]} + ${#foreign[@]} == 0)); then
 		((!unknown)) || { skip "not everything could be looked at: ${LIMITS%%$'\n'*}"; return; }
 		ok "only root can change the configuration in /etc/dokploy ($checked paths checked, not the data of apps)"
 		return
 	fi
 	((${#foreign[@]} == 0)) || fix "Look where the links lead that another user made, and delete the ones that you do not know."
-	((!bad_links)) || fix "A link does not protect what it leads to. Put the file itself in the place of the link, or let only root change the target."
+	((!bad_links)) || fix "A link does not protect what it leads to. Put the file itself in the place of the link, or let only root change it and the directories above it."
+	((!key_links)) || fix "A private key behind a link needs the mode 600 where it really is."
 	((!base)) || fix '$ chown root:root /etc/dokploy && chmod 755 /etc/dokploy'
 	((${#trees[@]} + ${#others[@]} + ${#apps[@]} + ${#readable[@]} == 0)) || fix "These commands leave links alone, because a link can lead to any file of the system:"
 	((${#trees[@]} == 0)) || fix "\$ find ${trees[*]} $safe chown -h root:root {} + -exec chmod go-w {} +"
 	# Somebody may have made thousands of them, with very long names.
 	part="${others[*]} -maxdepth 0"
-	((${#others[@]} <= 8)) || part="/etc/dokploy -mindepth 1 -maxdepth 1 -type d ! -name applications ! -name compose"
+	((${#others[@]} <= 8)) || part="/etc/dokploy/ -mindepth 1 -maxdepth 1 -type d ! -name applications ! -name compose"
 	((${#others[@]} == 0)) || fix "\$ find $part $safe chown -h root:root {} + -exec chmod go-w {} +"
 	((${#readable[@]} == 0)) || fix "\$ find /etc/dokploy/ssh /etc/dokploy/traefik/dynamic/certificates -maxdepth 0 $safe chmod 700 {} +"
 	[[ ${readable[*]} != *"/acme.json "* ]] || fix "\$ find /etc/dokploy/traefik/dynamic/acme.json -maxdepth 0 $safe chmod 600 {} +"
@@ -1353,7 +1417,6 @@ is_own_service() {
 # answer takes too long, for example from a network drive that is gone. Many containers
 # can use such a drive, so after three of them it only waits for a moment.
 declare -A INODES=()
-SLOW=0
 inode() {
 	local wait=5
 	if [[ -z ${INODES["$1"]:-} ]]; then
@@ -1588,7 +1651,9 @@ check_crash_loops() {
 		elif [[ -n ${C_SERVICE[$id]:-} ]]; then
 			continue # Swarm replaces its containers, handled above
 		elif [[ ${C_STATE[$id]} == restarting || (${C_RESTARTS[$id]} -ge 3 && ${C_STARTED[$id]} > $recently) ]]; then
-			found+=("${C_LABEL[$id]}: restarted ${C_RESTARTS[$id]} times, last exit code ${C_EXIT[$id]}")
+			text="${C_LABEL[$id]}: restarted ${C_RESTARTS[$id]} times"
+			[[ ${C_STATE[$id]} == running ]] || text+=", last exit code ${C_EXIT[$id]}" # Docker sets it to 0 at the start
+			found+=("$text")
 		elif [[ ${C_OWNER[$id]} == dokploy-traefik && ${C_STATE[$id]} != running ]]; then
 			found+=("dokploy-traefik is ${C_STATE[$id]}, no domain on this server works")
 		else

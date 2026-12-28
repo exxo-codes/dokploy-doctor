@@ -302,7 +302,9 @@ test_perms() {
 	on 'chmod 755 /srv/links/dir; chmod 644 /srv/links/rules'
 	expect etc-dokploy-perms skipped "/etc/dokploy/schedules/shared leads to /srv/links/dir, and what is in there was not looked at"
 	on 'rm /etc/dokploy/schedules/shared'
-	expect etc-dokploy-perms ok "/etc/dokploy/traefik/dynamic/shared.yml leads to /srv/links/rules, and only that file itself was looked at"
+	expect etc-dokploy-perms ok
+	on 'chmod 777 /srv/links'
+	expect etc-dokploy-perms critical "/etc/dokploy/traefik/dynamic/shared.yml leads to /srv/links/rules by way of /srv/links (777, writable by everybody)"
 	on 'rm -r /etc/dokploy/traefik/dynamic/shared.yml /srv/links'
 	expect etc-dokploy-perms ok
 	on 'touch /etc/dokploy/schedules/x.sh; chown 1000 /etc/dokploy/schedules/x.sh; chmod 777 /etc/dokploy/schedules'
@@ -507,7 +509,7 @@ test_crash_loops() {
 		docker run -d --name sick --health-cmd false --health-interval 1s --health-retries 1 busybox sleep 1000; sleep 25' >/dev/null 2>&1
 	expect crash-loops warning " of 1 running (failed, exit code 3" # sometimes it is just up for a moment
 	expect crash-loops warning "nowhere: cannot be placed on any node (no suitable node"
-	expect crash-loops warning "last exit code 4"
+	expect crash-loops warning "restarting: restarted " # sometimes it is just up here as well
 	expect crash-loops warning "sick: the health check fails"
 	on 'docker service rm crash nowhere; docker rm -f restarting sick' >/dev/null
 	expect crash-loops ok

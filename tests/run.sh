@@ -575,6 +575,10 @@ test_check_auth_secret() {
 	expect auth-secret skipped "could not be read"
 	change containers '/^C\|c1/s/running/exited/'
 	expect auth-secret skipped "does not run on this node"
+	healthy && write service-image 'dokploy/dokploy:latest' && : >"$FIXTURE/app-package" # too old for this variable?
+	expect auth-secret skipped "the version of Dokploy is not known, and before 0.29.3 it does not read BETTER_AUTH_SECRET_FILE"
+	write auth-secret-file public
+	expect auth-secret critical "is the default value from the source code"
 
 	healthy && write service-env '"ADVERTISE_ADDR=203.0.113.10"'
 	expect auth-secret critical "an update does not change this"
@@ -723,13 +727,12 @@ test_check_perms_links() {
 	ln -s logs/access.log "$base/traefik/dynamic/access.log"
 	expect etc-dokploy-perms ok '"evidence":[]'
 	ln -s "$outside/passwd" "$base/schedules/x"
-	expect etc-dokploy-perms ok "$base/schedules/x leads to $outside/passwd, and only that file itself was looked at"
-	doctor
-	contains "visible for people" "$(tr -s ' \n' ' ' <<<"$OUT")" "$base/schedules/x leads to"
+	ln -s /dev/null "$base/schedules/null"
+	expect etc-dokploy-perms ok '"evidence":[]'
 	ln -s "$outside/missing" "$base/schedules/broken"
 	expect etc-dokploy-perms ok "schedules/broken leads to $outside/missing, which does not exist"
-	ln -s /dev/null "$base/schedules/null"
-	expect etc-dokploy-perms ok "schedules/null leads to /dev/null"
+	doctor
+	contains "visible for people" "$(tr -s ' \n' ' ' <<<"$OUT")" "$base/schedules/broken leads to"
 	ln -s "$outside/dir" "$base/applications"
 	expect etc-dokploy-perms skipped "not everything could be looked at: $base/applications leads to $outside/dir, and what is in there was not looked at"
 	healthy && mv "$base" "$base.moved" && ln -s "$base.moved" "$base"
@@ -763,7 +766,7 @@ test_check_perms_links() {
 	done
 	chmod 644 "$outside/passwd"
 	healthy && mkdir -p "$base/compose/shop/code" && ln -s "$outside/passwd" "$base/compose/shop/code/.env" && chown -h 1000 "$base/compose/shop/code/.env"
-	expect etc-dokploy-perms ok ".env leads to $outside/passwd, and only that file itself was looked at"
+	expect etc-dokploy-perms ok "code/.env leads to $outside/passwd, which does not belong to the app"
 }
 
 # A link of root is no protection for the file that it leads to.
@@ -789,16 +792,115 @@ test_check_perms_link_targets() {
 	expect etc-dokploy-perms critical "schedules/x leads to $base/compose/shop/code/deploy/prod.yml (666, writable by everybody)"
 	if ((EUID == 0)); then
 		chmod 644 "$base/compose/shop/code/deploy/prod.yml" && chown -R 1000 "$base/compose/shop/code"
+		expect etc-dokploy-perms critical "schedules/x leads to $base/compose/shop/code/deploy/prod.yml by way of $base/compose/shop/code (755, belongs to user id 1000)\"],"
+		chown 0 "$base/compose/shop/code" "$base/compose/shop/code/deploy"
 		expect etc-dokploy-perms critical "schedules/x leads to $base/compose/shop/code/deploy/prod.yml (644, belongs to user id 1000)\"],"
 	fi
 	# Many links must not hide one, and must not take long.
 	healthy && mkdir -p "$base/compose/shop/code" && chmod -R go-w "$base"
 	for i in {1..3000}; do ln -s "$open/none" "$base/compose/shop/code/$i.yml"; done
 	SECONDS=0
-	expect etc-dokploy-perms ok "and 2996 more links"
-	ln -s "$open/file" "$base/compose/shop/code/z.yml"
-	expect etc-dokploy-perms critical "code/z.yml leads to $open/file (666, writable by everybody)"
+	expect etc-dokploy-perms skipped "2950 more links were not looked at"
+	ln -s "$open/file" "$base/volume-backups"
+	expect etc-dokploy-perms critical "volume-backups leads to $open/file (666, writable by everybody)"
 	((SECONDS < 10)) || fail "$SECONDS seconds for 3000 links"
+}
+
+# What counts is every directory and every link on the way to the target.
+test_check_perms_link_ways() {
+	local link base=$ROOT/etc/dokploy way=$TMP/way
+	rm -rf "$way" && mkdir -m 755 "$way" "$way/safe" "$way/open" "$way/open/dir" && chmod 755 "$TMP" && chmod 777 "$way/open"
+	install -m 644 /dev/null "$way/safe/file" && install -m 644 /dev/null "$way/open/dir/file"
+	healthy && ln -s "$way/safe/file" "$base/schedules/x"
+	expect etc-dokploy-perms ok '"evidence":[]'
+	for link in "$way/open/dir/file" "$way/open/missing" "$way/safe/../open/dir/../dir/file" "$way/second"; do
+		ln -sfn "$way/open/dir/file" "$way/second"
+		ln -sfn "$link" "$base/schedules/x"
+		expect etc-dokploy-perms critical " by way of $way/open (777, writable by everybody)\"],"
+	done
+	# The link in the middle can be exchanged, its target cannot.
+	ln -s "$way/safe" "$way/open/middle" && ln -sfn "$way/open/middle/file" "$base/schedules/x"
+	expect etc-dokploy-perms critical "schedules/x leads to $way/safe/file by way of $way/open (777, writable by everybody)"
+	# In a directory like /tmp nobody can exchange the files of root, but everybody can add one.
+	chmod 1777 "$way/open"
+	expect etc-dokploy-perms ok '"evidence":[]'
+	ln -sfn "$way/open/missing" "$base/schedules/x"
+	expect etc-dokploy-perms critical "schedules/x leads to $way/open/missing by way of $way/open (1777, writable by everybody)"
+	# Only root gets to the target, but not only root gets to the link on the way.
+	chmod 777 "$way/open" && chmod 700 "$way/safe" && ln -sfn "$way/open/dir/file" "$way/safe/link"
+	ln -sfn "$way/safe/link" "$base/schedules/x"
+	expect etc-dokploy-perms critical "schedules/x leads to $way/open/dir/file by way of $way/open"
+	ln -sfn "$way/safe/../open/dir/file" "$base/schedules/x"
+	expect etc-dokploy-perms critical "schedules/x leads to $way/open/dir/file by way of $way/open"
+	mkdir -m 777 "$way/safe/inner" && install -m 666 /dev/null "$way/safe/inner/file" && ln -sfn "$way/safe/inner/file" "$base/schedules/x"
+	expect etc-dokploy-perms ok '"evidence":[]'
+	ln -sfn x "$base/schedules/x"
+	expect etc-dokploy-perms skipped "schedules/x leads to something that could not be looked at"
+
+	# Directories in /etc/dokploy that are not looked at as a whole.
+	healthy && mkdir -p "$base/compose/shop/code" "$base/custom" && chmod -R go-w "$base"
+	ln -s ../schedules "$base/traefik/schedules" && expect etc-dokploy-perms ok '"evidence":[]'
+	for link in ../compose/shop/code ../custom ../compose; do
+		ln -sfn "$link" "$base/schedules/jobs"
+		expect etc-dokploy-perms skipped "schedules/jobs leads to $base/${link#../}, and what is in there was not looked at"
+	done
+	healthy && ln -s "$way/safe" "$base/logs" && mkdir -p "$base/compose/shop" && chmod 755 "$way/safe" && ln -s "$way/safe" "$base/compose/shop/files"
+	expect etc-dokploy-perms ok '"evidence":[]'
+	((EUID != 0)) || chown 1000 "$way/safe" && ln -sfn "$way/open/dir" "$base/logs" && chmod 755 "$way/open"
+	expect etc-dokploy-perms ok '"evidence":[]'
+	chmod 777 "$way/safe"
+	expect etc-dokploy-perms critical "compose/shop/files leads to $way/safe (777, writable by everybody)"
+	((EUID != 0)) || chown 0 "$way/safe"
+	healthy && mv "$base/traefik" "$base/traefik-config" && ln -s traefik-config "$base/traefik" && chmod 777 "$base/traefik-config/dynamic"
+	expect etc-dokploy-perms skipped "traefik leads to $base/traefik-config, and what is in there was not looked at"
+
+	# What is wrong with the place of the link is only said once.
+	healthy && chmod 777 "$base" "$base/schedules" && ln -s "$way/dir" "$base/schedules/x" && mkdir "$way/dir"
+	ln -s ../../schedules/x "$base/traefik/dynamic/y.yml" && chmod 755 "$way/dir"
+	expect etc-dokploy-perms critical "\"evidence\":[\"$base (777, writable by everybody)\",\"$base/schedules (777, writable by everybody)\",\"$base/traefik/dynamic/y.yml leads to $way/dir, and what is in there"
+	lacks "no hint about links" "$OUT" "A link does not protect"
+
+	# /etc/dokploy itself can be a link.
+	healthy && mkdir -p "$way/data" && chmod 755 "$way/data" && mv "$base" "$way/data/dokploy" && ln -s "$way/data/dokploy" "$base"
+	sed -i "s#directory: /etc/dokploy#directory: $base#" "$base/traefik/traefik.yml"
+	printf 'accessLog:\n  filePath: %s/traefik/dynamic/access.log\n' "$base" >>"$base/traefik/traefik.yml"
+	expect etc-dokploy-perms ok '"evidence":[]'
+	expect traefik-access-log warning '"$ cd'
+	chmod 777 "$way/data"
+	expect etc-dokploy-perms critical "$base leads to $way/data/dokploy by way of $way/data (777, writable by everybody)\"],"
+	expect traefik-access-log warning
+	lacks "no command, others can exchange everything" "$OUT" '"$ '
+	chmod 755 "$way/data"
+	for link in {1..9}; do mkdir -m 777 "$base/backup-$link"; done
+	doctor --only etc-dokploy-perms
+	sed -n 's/^\(  Fix\)\{0,1\} *\$ //p' <<<"$OUT" | sed -E 's#chown (-h )?root:root#true#' >"$TMP/fix"
+	"$BASH" -e "$TMP/fix" || fail "the printed commands"
+	expect etc-dokploy-perms ok
+
+	# A private key behind a link.
+	healthy && mkdir -p "$base/keys" "$base/traefik/dynamic/certificates/shop" && install -m 644 /dev/null "$base/keys/shop.pem"
+	chmod -R go-w "$base" && ln -s ../../../../keys/shop.pem "$base/traefik/dynamic/certificates/shop/privkey.key"
+	expect etc-dokploy-perms warning "certificates/shop/privkey.key (private key, readable by everybody)"
+	contains "what to do" "$OUT" "A private key behind a link needs the mode 600 where it really is."
+	chmod 600 "$base/keys/shop.pem"
+	expect etc-dokploy-perms ok
+
+	# Not every error means that there is nothing.
+	healthy && ln -s "$way/broken/x" "$base/volume-backups"
+	printf '#!/bin/bash\n[[ $* != *%q* ]] || { echo "stat: cannot statx: Transport endpoint is not connected" >&2; exit 1; }\nPATH=%q stat "$@"\n' "$way/broken" "$PATH" >"$TMP/stat"
+	chmod 755 "$TMP/stat"
+	PATH=$TMP:$PATH expect etc-dokploy-perms skipped "volume-backups leads to something that could not be looked at"
+	rm "$TMP/stat"
+
+	if ((EUID == 0)); then
+		healthy && mkdir -p "$base/compose/shop/code" "$base/stacks" && chmod -R go-w "$base"
+		install -m 644 -o 1000 /dev/null "$base/stacks/shop.yml" && ln -s ../../../stacks/shop.yml "$base/compose/shop/code/docker-compose.yml"
+		expect etc-dokploy-perms critical "code/docker-compose.yml leads to $base/stacks/shop.yml (644, belongs to user id 1000)"
+		healthy && mkdir -m 755 "$way/home" "$way/home/infra" && chown 1000 "$way/home" && install -m 644 /dev/null "$way/home/infra/x.yml"
+		ln -s "$way/home/infra/x.yml" "$base/traefik/dynamic/x.yml"
+		expect etc-dokploy-perms critical "x.yml leads to $way/home/infra/x.yml by way of $way/home (755, belongs to user id 1000)"
+	fi
+	chmod 700 "$TMP"
 }
 
 # On an old server every user can choose the names in /etc/dokploy.
@@ -824,7 +926,7 @@ test_check_perms_names() {
 	for i in {1..3000}; do mkdir -m 777 "$base/$long$i"; done
 	SECONDS=0
 	expect etc-dokploy-perms critical "and 2992 more"
-	contains "a short command" "$OUT" "\$ find $base -mindepth 1 -maxdepth 1 -type d ! -name applications ! -name compose ! -type l -exec"
+	contains "a short command" "$OUT" "\$ find $base/ -mindepth 1 -maxdepth 1 -type d ! -name applications ! -name compose ! -type l -exec"
 	((SECONDS < 10)) || fail "$SECONDS seconds for 3000 directories"
 	doctor --only etc-dokploy-perms
 	sed -n 's/^\(  Fix\)\{0,1\} *\$ //p' <<<"$OUT" | sed -E 's#chown (-h )?root:root#true#' >"$TMP/fix"
@@ -1073,6 +1175,13 @@ test_names_of_dokploy() {
 	expect docker-sock info "dokploy-monitoring (container)"
 	write app-package '"version": "v0.31.9",'
 	expect docker-sock ok
+	# A task is "starting" until its health check succeeds, and a dead node says "running" for ever.
+	cp "$FIXTURE/tasks" "$TMP/tasks"
+	change tasks '/^svc1/s/\|"running"\|"running"\|/|"running"|"starting"|/'
+	expect version-cve ok "running version: 0.31.9 (read from the container"
+	append tasks "$(sed -n '/^svc1/{s/"running"|"running"/"shutdown"|"running"/;s/c1$/c9/;p}' "$TMP/tasks")"
+	expect docker-sock ok
+	lacks "a container of a dead node" "$(<"$STUB_LOG")" "exec c9"
 	# In a crash loop the next container of Dokploy exists before its task knows about it.
 	local next=0123456789abcdefghijklmno
 	healthy && append ps "c4 \"dokploy.1.$next\"" && append containers "C|c4|0|0|\"0001-01-01T00:00:00Z\"|\"created\"||\"/dokploy.1.$next\"|\"x\"|\"local\"||\"/nonexistent\"|\"default\"|||||" \
@@ -1246,7 +1355,7 @@ test_check_crash_loops() {
 	healthy && append ps c4 && append containers "C|c4|7|1|\"$now\"|\"restarting\"||\"/app-1\"|\"x\"|\"local\"||\"/nonexistent\"|\"bridge\"||\"P\"|\"E\"|\"app\"|"
 	expect crash-loops warning "P / E / app (app-1): restarted 7 times, last exit code 1"
 	change containers '/^C\|c4/s/restarting/running/'
-	expect crash-loops warning "restarted 7 times"
+	expect crash-loops warning "restarted 7 times\"]"
 	change containers "/^C\|c4/s/$now/$old/"
 	expect crash-loops ok
 	change containers '/^C\|c4/s/"running"\|/"running"|"unhealthy"/'

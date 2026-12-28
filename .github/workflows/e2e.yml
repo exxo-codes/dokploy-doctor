@@ -25,6 +25,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # Once something on a new runner already used port 443, and the installer stopped.
+      # This shows what it is and gives it a minute.
+      - name: Wait for the ports of Dokploy
+        run: |
+          for _ in $(seq 20); do
+            sudo ss -tulnp | grep -E ':(80|443|3000) ' || break
+            sleep 3
+          done
+
       - name: Install Dokploy
         run: |
           curl -fsSL https://dokploy.com/install.sh -o "$RUNNER_TEMP/install.sh"
